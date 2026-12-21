@@ -1,0 +1,34 @@
+{
+  "name": "hotpatch-exec",
+  "version": "1.0.0",
+  "command_name": "hotpatch-exec",
+  "extension_author": "Kazuma Matsumoto",
+  "original_author": "Kazuma Matsumoto",
+  "repo_url": "https://github.com/y637F9QQ2x/hotpatch-exec",
+  "help": "Kernel-mediated hot-patch application for cross-process code modification",
+  "long_help": "Cross-process code execution via the Windows kernel hot-patch mechanism (NtManageHotPatch).\nDelivers position-independent shellcode into a remote process without calling NtWriteVirtualMemory,\nNtAllocateVirtualMemory (remote), or NtProtectVirtualMemory from user mode.\n\nUsage: hotpatch-exec <pid> <shellcode_bin>\n\nArguments:\n  pid            Target process ID (int32)\n  shellcode_bin  Shellcode file (position-independent, x64, max 4096 bytes)\n\nRequires SeDebugPrivilege for cross-process handle access.\nSupported on Windows 11 22H2 (build 22621) and later, x64 only.",
+  "entrypoint": "go",
+  "depends_on": "coff-loader",
+  "init": "",
+  "files": [
+    {
+      "os": "windows",
+      "arch": "amd64",
+      "path": "hotpatch_exec.x64.o"
+    }
+  ],
+  "arguments": [
+    {
+      "name": "pid",
+      "desc": "Target process ID",
+      "type": "int",
+      "optional": false
+    },
+    {
+      "name": "shellcode_bin",
+      "desc": "Shellcode file (position-independent, x64, max 4096 bytes)",
+      "type": "file",
+      "optional": false
+    }
+  ]
+}
