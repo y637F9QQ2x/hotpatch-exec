@@ -69,7 +69,12 @@ COFFLoader64.exe go hotpatch_exec.x64.o <pid> <shellcode_bin>
 cli4bofs exec hotpatch_exec.x64.o -- <pid> <shellcode_bin>
 ```
 
-Output on success: `ok <pid>`
+Output on success:
+
+- `ok <pid> [hotpatch]` - kernel hot-patch path succeeded (no PROTECTEXECVM or
+  WRITEVM_REMOTE ETW-TI events)
+- `ok <pid> [apc-fallback]` - class 7 hot-patch failed, fell back to direct APC
+  to mapped section view (standard MapViewRemote + QueueApcThread events only)
 
 Error codes (terse by default, verbose with `-DVERBOSE`):
 
@@ -116,7 +121,10 @@ remain in the COFF.
 
 ## Supported Windows versions
 
-- Windows 11 22H2 (build 22621) and later
+- Windows 11 22H2 (build 22621) through Windows 11 24H2 (build 26100): full
+  hot-patch path (`[hotpatch]` output)
+- Windows 11 Insider Preview (build 29728+): APC fallback only
+  (`[apc-fallback]` output)
 - x64 only
 
 The kernel hot-patch infrastructure (`NtManageHotPatch` and supporting
@@ -124,6 +132,23 @@ internal functions) is present starting from Windows 11 22H2. Earlier builds
 do not expose the required info classes. The BOF reads the local ntdll's
 `TimeDateStamp` and `CheckSum` at runtime, so it adapts automatically to
 different ntdll builds within the supported range.
+
+**Build 29728+ limitation:** Microsoft redesigned the `NtManageHotPatch`
+class 7 (`HotPatchApplyImagePatch`) input structure in Dev channel builds.
+The old layout accepted cross-process handles (`ProcessHandle` +
+`PatchSectionHandle`), enabling ring-0 code modification in a remote
+process. The new layout (confirmed via RE of
+`ntoskrnl!MiApplyImageHotPatchRequestPerform` on build 29728) uses
+current-process-only VAD-based resolution via
+`MiGetVadForHotPatchInProgress` -- both `TargetBaseAddress` and
+`PatchBaseAddress` must be mapped in the calling process.
+Cross-process hot-patch application is no longer supported. The BOF
+automatically detects class 7 failure and falls back to direct APC
+execution via the mapped section view, which still works but generates
+standard `MapViewRemote` and `QueueApcThread` ETW-TI events.
+
+Tested on: Windows 11 Pro Insider Preview Build 29728.1002 (APC fallback
+path verified functional).
 
 ## Telemetry profile
 
@@ -134,7 +159,8 @@ different ntdll builds within the supported range.
 | `MapViewRemote`        | NtMapViewOfSection        | Cross-process section mapping of the patch PE image       |
 | `QueueApcThread` (ID 4)| NtQueueApcThread          | User APC queued to trigger shellcode execution            |
 
-**Events NOT generated** (key operational advantage):
+**Events NOT generated** (applies only when hot-patch path succeeds, i.e. `[hotpatch]` output;
+the APC fallback path generates standard `MapViewRemote` and `QueueApcThread` events):
 
 | Event              | Why absent                                                                             |
 |--------------------|----------------------------------------------------------------------------------------|
@@ -176,7 +202,7 @@ required for `NtCreateSection` to load it as `SEC_IMAGE`.
 |----------|-------------|----------|
 | Process  | `PROCESS_VM_OPERATION \| PROCESS_VM_READ \| PROCESS_QUERY_INFORMATION` | 0x0418 |
 | Thread   | `THREAD_SET_CONTEXT`  | 0x0010   |
-| File     | `FILE_WRITE_DATA \| FILE_READ_DATA \| SYNCHRONIZE \| DELETE` | 0x00110003 |
+| File     | `FILE_WRITE_DATA \| FILE_READ_DATA \| FILE_EXECUTE \| SYNCHRONIZE \| DELETE` | 0x00110023 |
 | Section  | `SECTION_ALL_ACCESS`  | 0x000F001F |
 
 `PROCESS_VM_WRITE` (0x0020) is never requested. `PROCESS_ALL_ACCESS` is
