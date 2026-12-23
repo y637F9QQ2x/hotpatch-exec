@@ -1,40 +1,52 @@
 # hotpatch-exec
 
-Cross-process code execution via the Windows kernel hot-patch mechanism
-(`NtManageHotPatch`). Delivers position-independent shellcode into a remote
-process without calling `NtWriteVirtualMemory`, `NtAllocateVirtualMemory`
-(remote), or `NtProtectVirtualMemory` from user mode. The kernel performs
-atomic function-prologue rewriting from ring 0 during an inter-processor
-interrupt (IPI) synchronization window.
+Cross-process shellcode execution that attempts the Windows kernel hot-patch
+mechanism (`NtManageHotPatch`) and falls back to APC injection. It delivers
+position-independent shellcode into a remote process without calling
+`NtWriteVirtualMemory`, `NtAllocateVirtualMemory` (remote), or
+`NtProtectVirtualMemory` from user mode: it maps the shellcode into the target
+as an image section and triggers it with a user APC. The kernel hot-patch
+path (class 7) rewrites function prologues from ring 0, but only in the
+calling process and only for a registered patch, so on build 26300 the BOF's
+class 7 call fails and the APC fallback runs the shellcode.
 
 ## Primitive chain
 
-Three undocumented behaviors discovered via reverse engineering of
-`ntoskrnl!MiHotPatchCreatePatchSection` and `ntoskrnl!MiApplyHotPatchToImage`:
+Read via reverse engineering of `ntoskrnl!MiCreatePatchSectionRequest` and
+`ntoskrnl!MiApplyImageHotPatchRequest` on build 26300:
 
-1. **Unsigned patch acceptance.** `NtManageHotPatch` class 10
-   (`HotPatchCreatePatchSection`) creates a kernel section object from a
-   hot-patch PE image. The kernel parses `IMAGE_HOT_PATCH_INFO` but does not
-   enforce Authenticode signing or Code Integrity (CI) policy on the patch PE.
-   Any PE with structurally valid hot-patch metadata is accepted.
+1. **Registered patch only (class 10).** `NtManageHotPatch` class 10
+   (`ManageHotPatchCreatePatchSection`) creates a kernel image section only
+   for a patch already registered for the base image, and returns
+   `STATUS_PATCH_NOT_REGISTERED` otherwise. Registration (class 0 or class 3)
+   requires `SeLoadDriverPrivilege`. At registration the patch file is opened
+   at signing level 0, so a privileged caller can register an unsigned patch
+   PE and then map it (reported by Signal Labs). Class 10 does not accept an
+   arbitrary PE from an unprivileged caller.
 
-2. **Ring-0 code page modification.** `NtManageHotPatch` class 7
-   (`HotPatchApplyImagePatch`) atomically rewrites function prologues in the
-   target process from ring 0 via `MiApplyHotPatchToImage`. No user-mode
-   `NtProtectVirtualMemory` call is emitted. `PAGE_EXECUTE_READWRITE` is never
-   requested. CIG (Code Integrity Guard) enforcement on code page modification
-   is not invoked. The corresponding `PROTECTEXECVM` and `WRITEVM_REMOTE`
-   ETW-TI events do not fire.
+2. **Ring-0 code page modification (calling process, registered patch).**
+   `NtManageHotPatch` class 7 (`ManageHotPatchApplyImagePatch`) rewrites
+   function prologues from ring 0 through a system-space mapping of the image
+   pages, via `MiApplyImageHotPatch`. No user-mode `NtProtectVirtualMemory`
+   call is emitted and `PAGE_EXECUTE_READWRITE` is never requested, so the
+   write produces no `PROTECTVM` or `WRITEVM` ETW-TI event. The handler acts
+   only on the calling process (`ProcessHandle` must be `NtCurrentProcess()`)
+   and only on a registered patch. The BOF's call names another process and an
+   unregistered patch, so on build 26300 it fails and the ring-0 write does
+   not occur.
 
-3. **Stamp/checksum trust without provenance.** The hot-patch base table
-   uses `TimeDateStamp` and `CheckSum` to match the patch to its target
-   module. The kernel trusts these values without validating vendor
-   provenance. Any PE whose base entry matches a loaded module's
-   stamp/checksum is accepted as a valid patch for that module.
+3. **Checksum and time-date-stamp matching.** The hot-patch base table uses
+   `OriginalTimeDateStamp` and `OriginalCheckSum` to match the patch to its
+   target module. Matching alone is not sufficient: the kernel applies only a
+   patch file that is registered for that base image, so a PE whose base entry
+   matches a loaded module's stamp and checksum is not accepted unless it is
+   also registered.
 
-The BOF targets `ntdll.dll` in the remote process, redirecting `NtTestAlert`
-to attacker-supplied shellcode. Execution is triggered by queuing a user APC
-to a thread in the target process and alerting it.
+The BOF targets `ntdll.dll` in the remote process. When class 7 succeeds it
+redirects `NtTestAlert` to the shellcode; on build 26300 class 7 fails, so the
+BOF queues a user APC whose routine is the shellcode mapped into the target.
+The APC runs when the chosen thread next enters an alertable wait or calls
+`NtTestAlert`.
 
 All module and export resolution is performed via PEB walk with DJB2 hashing
 (zero plaintext strings in the binary). NT syscalls are dispatched via Hell's
@@ -71,10 +83,12 @@ cli4bofs exec hotpatch_exec.x64.o -- <pid> <shellcode_bin>
 
 Output on success:
 
-- `ok <pid> [hotpatch]` - kernel hot-patch path succeeded (no PROTECTEXECVM or
-  WRITEVM_REMOTE ETW-TI events)
-- `ok <pid> [apc-fallback]` - class 7 hot-patch failed, fell back to direct APC
-  to mapped section view (standard MapViewRemote + QueueApcThread events only)
+- `ok <pid> [hotpatch]` - the class 7 call returned success (no PROTECTVM or
+  WRITEVM ETW-TI events); on build 26300 the class 7 call fails, so the BOF
+  prints `[apc-fallback]` instead
+- `ok <pid> [apc-fallback]` - class 7 failed, fell back to a direct user APC
+  into the mapped section view (only the QueueApcThread ETW-TI event; the
+  cross-process image-section map is not an ETW-TI event)
 
 Error codes (terse by default, verbose with `-DVERBOSE`):
 
@@ -121,34 +135,37 @@ remain in the COFF.
 
 ## Supported Windows versions
 
-- Windows 11 22H2 (build 22621) through Windows 11 24H2 (build 26100): full
-  hot-patch path (`[hotpatch]` output)
-- Windows 11 Insider Preview (build 29728+): APC fallback only
-  (`[apc-fallback]` output)
+- `NtManageHotPatch` and the hot-patch infrastructure are present from
+  Windows 10 version 1809 onward; the two info classes this BOF uses require
+  the hot-patch dispatcher to be enabled at boot.
+- Read on Windows 11, build 26300 (kernel `ntoskrnl.exe` 10.0.26100.10248, OS
+  build 26300.10251): the class 7 call fails and the BOF uses the APC fallback
+  (`[apc-fallback]` output), because class 7 applies only a registered patch
+  and only in the calling process.
 - x64 only
 
-The kernel hot-patch infrastructure (`NtManageHotPatch` and supporting
-internal functions) is present starting from Windows 11 22H2. Earlier builds
-do not expose the required info classes. The BOF reads the local ntdll's
-`TimeDateStamp` and `CheckSum` at runtime, so it adapts automatically to
-different ntdll builds within the supported range.
+`NtManageHotPatch` is present from Windows 10 version 1809 onward (its entry in
+j00ru's system call tables). The BOF reads the local ntdll's `TimeDateStamp`
+and `CheckSum` at runtime, so it adapts to different ntdll builds.
 
-**Build 29728+ limitation:** Microsoft redesigned the `NtManageHotPatch`
-class 7 (`HotPatchApplyImagePatch`) input structure in Dev channel builds.
-The old layout accepted cross-process handles (`ProcessHandle` +
-`PatchSectionHandle`), enabling ring-0 code modification in a remote
-process. The new layout (confirmed via RE of
-`ntoskrnl!MiApplyImageHotPatchRequestPerform` on build 29728) uses
-current-process-only VAD-based resolution via
-`MiGetVadForHotPatchInProgress` -- both `TargetBaseAddress` and
-`PatchBaseAddress` must be mapped in the calling process.
-Cross-process hot-patch application is no longer supported. The BOF
-automatically detects class 7 failure and falls back to direct APC
-execution via the mapped section view, which still works but generates
-standard `MapViewRemote` and `QueueApcThread` ETW-TI events.
+**Class 7 is calling-process and registered-patch only.** On build 26300
+(kernel `ntoskrnl.exe` 10.0.26100.10248), `MiApplyImageHotPatchRequest` takes
+the `MANAGE_HOT_PATCH_APPLY_IMAGE_PATCH` structure: `Version` must be 2,
+`ProcessHandle` must be `NtCurrentProcess()` (`-1`), and `BaseImageAddress`
+and `PatchImageAddress` must be nonzero. It resolves both images by their VAD
+in the calling process (`MiGetVadForHotPatchInProgress`) and applies the patch
+only if one of the patches registered for the base image has the same control
+area as the image at `PatchImageAddress`; otherwise it returns
+`STATUS_PATCH_NOT_REGISTERED`. The handler never uses a cross-process handle.
+The BOF passes a shorter buffer with a target process handle and a section
+handle, which the dispatcher rejects before the handler runs, so the BOF
+detects the class 7 failure and falls back to a direct user APC into the
+mapped section view. The fallback runs the shellcode and generates the
+`QueueApcThread` ETW-TI event; the cross-process image-section map is not an
+ETW-TI event.
 
-Tested on: Windows 11 Pro Insider Preview Build 29728.1002 (APC fallback
-path verified functional).
+Read against Windows 11 build 26300; on that build the BOF takes the APC
+fallback path.
 
 ## Telemetry profile
 
@@ -156,24 +173,36 @@ path verified functional).
 
 | Event                  | Triggering call           | Notes                                                     |
 |------------------------|---------------------------|-----------------------------------------------------------|
-| `MapViewRemote`        | NtMapViewOfSection        | Cross-process section mapping of the patch PE image       |
-| `QueueApcThread` (ID 4)| NtQueueApcThread          | User APC queued to trigger shellcode execution            |
+| `QueueApcThread` (ID 4)| NtQueueApcThread          | User APC queued to a thread of the target process         |
 
-**Events NOT generated** (applies only when hot-patch path succeeds, i.e. `[hotpatch]` output;
-the APC fallback path generates standard `MapViewRemote` and `QueueApcThread` events):
+The cross-process map of the patch image (`NtMapViewOfSection`) produces no
+ETW-TI map-view event, because on build 26300 the kernel writes the map-view
+ETW-TI events only for views of non-image sections, and the patch is an image
+section. That map invokes the image-load notify routines
+(`PsSetLoadImageNotifyRoutine`) instead, with the target process ID and the
+temporary file name.
+
+**Events the chain does not generate** (on build 26300 the chain is a
+cross-process image-section map plus a user APC):
 
 | Event              | Why absent                                                                             |
 |--------------------|----------------------------------------------------------------------------------------|
-| `ALLOCVM_REMOTE`   | No NtAllocateVirtualMemory call for the remote process; memory comes from section map  |
-| `WRITEVM_REMOTE`   | No NtWriteVirtualMemory call; the kernel modifies code pages from ring 0               |
-| `PROTECTEXECVM`    | No NtProtectVirtualMemory call; ring-0 hot-patch application does not use it           |
-| `SetContextThread` | No NtSetContextThread call; execution is triggered via APC, not context manipulation   |
+| `ALLOCVM_REMOTE`   | No NtAllocateVirtualMemory call; the shellcode arrives through the section map          |
+| `WRITEVM_REMOTE`   | No NtWriteVirtualMemory call; the shellcode arrives through the section map             |
+| `PROTECTVM_REMOTE` | No NtProtectVirtualMemory call                                                          |
+| `SetContextThread` | No NtSetContextThread call; the shellcode runs through an APC, not context manipulation |
 
 **Additional ETW providers:**
 
-- `Microsoft-Windows-Kernel-HotPatch` provider may emit events for
-  `NtManageHotPatch` calls. As of Win11 24H2, no known EDR product
-  subscribes to or correlates these events. This could change.
+- Build 26300 registers no `Microsoft-Windows-Kernel-HotPatch` provider.
+  Hot-patch management calls (class 0 `LoadPatch`, class 3 `LoadPatchForUser`,
+  class 7 `ApplyImagePatch`) are logged through TraceLogging on the
+  `Microsoft-Windows-Kernel-Mm` provider
+  (`{7e9e8b9c-406c-5d73-e566-0f50ea3ade3e}`); the registered manifest provider
+  for hot patching is `Microsoft-Windows-Hotpatch-Monitor`. The dispatcher
+  writes `ApplyImagePatch` after the class 7 handler returns, for a failed
+  apply too, but the BOF's class 7 request is rejected in the dispatcher before
+  the handler runs, so it writes no `ApplyImagePatch` event.
 
 ### Minifilter IRPs generated
 
@@ -181,13 +210,15 @@ the APC fallback path generates standard `MapViewRemote` and `QueueApcThread` ev
 |-------------------------|------------------------------------------------------|
 | `IRP_MJ_CREATE`         | NtCreateFile for the temporary PE file               |
 | `IRP_MJ_WRITE`          | NtWriteFile to write the constructed PE to disk      |
-| `IRP_MJ_SET_INFORMATION`| FileDispositionInformation to mark file for deletion |
-| `IRP_MJ_CLEANUP`        | File handle close triggers pending deletion          |
+| `IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION` | NtCreateSection creating the SEC_IMAGE section of the file |
+| `IRP_MJ_SET_INFORMATION`| FileDispositionInformation delete request, which fails with STATUS_CANNOT_DELETE |
 
-The temporary file is created in `C:\Windows\Temp\` as `hp<pid_hex>.tmp` and
-is marked for deletion via `FileDispositionInformation` immediately after
-the image section is created. The file exists on disk for the minimum time
-required for `NtCreateSection` to load it as `SEC_IMAGE`.
+The temporary file is created in `C:\Windows\Temp\` as `hp<pid_hex>.tmp`,
+where `<pid_hex>` is the target process ID as eight lowercase hexadecimal
+digits. The BOF requests its deletion via `FileDispositionInformation` after
+the image section is created, but because the section still references the
+file, NTFS fails the request with `STATUS_CANNOT_DELETE` and the file remains
+on disk.
 
 ### Kernel callbacks triggered
 
@@ -224,10 +255,14 @@ names, or tool-identifying strings are present.
 
 The following detection logic could match this BOF's behavior:
 
-- **NtManageHotPatch SSN monitoring.** This syscall is rarely used outside
-  Windows Update servicing. Any call to this SSN from a non-system context
-  is anomalous. No public Sigma rule exists as of December 2026, but the
-  syscall number could be signatured.
+- **NtManageHotPatch SSN monitoring.** `NtManageHotPatch` is called by the
+  ntdll loader (class 9, `ManageHotPatchCheckEnabled`) during initialization
+  of almost every process, and on a device that receives hotpatch updates the
+  loader also calls classes 7, 8 and 10 inside ordinary processes, so a call
+  to this syscall is not anomalous by itself. A class 7 or class 10 call that
+  does not come from the ntdll loader routines is a more specific signal, but
+  telling it apart needs call stacks, because the `ApplyImagePatch` event
+  identifies only the calling process.
 
 - **Cross-process NtMapViewOfSection with SEC_IMAGE.** Standard indicator
   for image-based techniques. Existing Sigma rules for cross-process section
@@ -266,7 +301,8 @@ On both success and error paths, the BOF:
 - Zeros and frees the heap buffer containing the constructed PE
 - Zeros the syscall table in the stack frame
 - Zeros the global API pointer table
-- Marks the temporary file for deletion before closing its handle
+- Requests deletion of the temporary file before closing its handle (the
+  request fails while the section is open, so the file remains on disk)
 
 ## Disclaimer
 
