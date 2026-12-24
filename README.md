@@ -15,7 +15,7 @@ class 7 call fails and the APC fallback runs the shellcode.
 Read via reverse engineering of `ntoskrnl!MiCreatePatchSectionRequest` and
 `ntoskrnl!MiApplyImageHotPatchRequest` on build 26300:
 
-1. **Registered patch only (class 10).** `NtManageHotPatch` class 10
+1. Registered patch only (class 10). `NtManageHotPatch` class 10
    (`ManageHotPatchCreatePatchSection`) creates a kernel image section only
    for a patch already registered for the base image, and returns
    `STATUS_PATCH_NOT_REGISTERED` otherwise. Registration (class 0 or class 3)
@@ -24,18 +24,26 @@ Read via reverse engineering of `ntoskrnl!MiCreatePatchSectionRequest` and
    PE and then map it (reported by Signal Labs). Class 10 does not accept an
    arbitrary PE from an unprivileged caller.
 
-2. **Ring-0 code page modification (calling process, registered patch).**
+2. Ring-0 code page modification (calling process, registered patch).
    `NtManageHotPatch` class 7 (`ManageHotPatchApplyImagePatch`) rewrites
    function prologues from ring 0 through a system-space mapping of the image
    pages, via `MiApplyImageHotPatch`. No user-mode `NtProtectVirtualMemory`
    call is emitted and `PAGE_EXECUTE_READWRITE` is never requested, so the
-   write produces no `PROTECTVM` or `WRITEVM` ETW-TI event. The handler acts
-   only on the calling process (`ProcessHandle` must be `NtCurrentProcess()`)
-   and only on a registered patch. The BOF's call names another process and an
-   unregistered patch, so on build 26300 it fails and the ring-0 write does
-   not occur.
+   write produces no `PROTECTVM` or `WRITEVM` ETW-TI event. On build 26300
+   (kernel 10.0.26100.10248), `MiApplyImageHotPatchRequest` takes the
+   `MANAGE_HOT_PATCH_APPLY_IMAGE_PATCH` structure: `Version` must be 2,
+   `ProcessHandle` must be `NtCurrentProcess()` (`-1`), and
+   `BaseImageAddress` and `PatchImageAddress` must be nonzero. It resolves
+   both images by their VAD in the calling process
+   (`MiGetVadForHotPatchInProgress`) and applies the patch only if a
+   registered patch for the base image has the same control area as the image
+   at `PatchImageAddress`; otherwise it returns
+   `STATUS_PATCH_NOT_REGISTERED`. The handler never uses a cross-process
+   handle. The BOF passes a shorter buffer with a target process handle and a
+   section handle, which the dispatcher rejects before the handler runs, so
+   the ring-0 write does not occur.
 
-3. **Checksum and time-date-stamp matching.** The hot-patch base table uses
+3. Checksum and time-date-stamp matching. The hot-patch base table uses
    `OriginalTimeDateStamp` and `OriginalCheckSum` to match the patch to its
    target module. Matching alone is not sufficient: the kernel applies only a
    patch file that is registered for that base image, so a PE whose base entry
@@ -136,36 +144,17 @@ remain in the COFF.
 ## Supported Windows versions
 
 - `NtManageHotPatch` and the hot-patch infrastructure are present from
-  Windows 10 version 1809 onward; the two info classes this BOF uses require
-  the hot-patch dispatcher to be enabled at boot.
+  Windows 10 version 1809 onward (j00ru's system call tables list the SSN);
+  the two info classes this BOF uses require the hot-patch dispatcher to be
+  enabled at boot.
 - Read on Windows 11, build 26300 (kernel `ntoskrnl.exe` 10.0.26100.10248, OS
   build 26300.10251): the class 7 call fails and the BOF uses the APC fallback
   (`[apc-fallback]` output), because class 7 applies only a registered patch
   and only in the calling process.
 - x64 only
 
-`NtManageHotPatch` is present from Windows 10 version 1809 onward (its entry in
-j00ru's system call tables). The BOF reads the local ntdll's `TimeDateStamp`
-and `CheckSum` at runtime, so it adapts to different ntdll builds.
-
-**Class 7 is calling-process and registered-patch only.** On build 26300
-(kernel `ntoskrnl.exe` 10.0.26100.10248), `MiApplyImageHotPatchRequest` takes
-the `MANAGE_HOT_PATCH_APPLY_IMAGE_PATCH` structure: `Version` must be 2,
-`ProcessHandle` must be `NtCurrentProcess()` (`-1`), and `BaseImageAddress`
-and `PatchImageAddress` must be nonzero. It resolves both images by their VAD
-in the calling process (`MiGetVadForHotPatchInProgress`) and applies the patch
-only if one of the patches registered for the base image has the same control
-area as the image at `PatchImageAddress`; otherwise it returns
-`STATUS_PATCH_NOT_REGISTERED`. The handler never uses a cross-process handle.
-The BOF passes a shorter buffer with a target process handle and a section
-handle, which the dispatcher rejects before the handler runs, so the BOF
-detects the class 7 failure and falls back to a direct user APC into the
-mapped section view. The fallback runs the shellcode and generates the
-`QueueApcThread` ETW-TI event; the cross-process image-section map is not an
-ETW-TI event.
-
-Read against Windows 11 build 26300; on that build the BOF takes the APC
-fallback path.
+The BOF reads the local ntdll's `TimeDateStamp` and `CheckSum` at runtime, so
+it adapts to different ntdll builds.
 
 ## Telemetry profile
 
@@ -182,8 +171,9 @@ section. That map invokes the image-load notify routines
 (`PsSetLoadImageNotifyRoutine`) instead, with the target process ID and the
 temporary file name.
 
-**Events the chain does not generate** (on build 26300 the chain is a
-cross-process image-section map plus a user APC):
+#### Events not generated
+
+On build 26300 the chain is a cross-process image-section map plus a user APC:
 
 | Event              | Why absent                                                                             |
 |--------------------|----------------------------------------------------------------------------------------|
@@ -192,7 +182,7 @@ cross-process image-section map plus a user APC):
 | `PROTECTVM_REMOTE` | No NtProtectVirtualMemory call                                                          |
 | `SetContextThread` | No NtSetContextThread call; the shellcode runs through an APC, not context manipulation |
 
-**Additional ETW providers:**
+#### Additional ETW providers
 
 - Build 26300 registers no `Microsoft-Windows-Kernel-HotPatch` provider.
   Hot-patch management calls (class 0 `LoadPatch`, class 3 `LoadPatchForUser`,
@@ -253,45 +243,53 @@ names, or tool-identifying strings are present.
 
 ### Known detection surface
 
-The following detection logic could match this BOF's behavior:
+The following detection logic could match this BOF's behavior.
 
-- **NtManageHotPatch SSN monitoring.** `NtManageHotPatch` is called by the
-  ntdll loader (class 9, `ManageHotPatchCheckEnabled`) during initialization
-  of almost every process, and on a device that receives hotpatch updates the
-  loader also calls classes 7, 8 and 10 inside ordinary processes, so a call
-  to this syscall is not anomalous by itself. A class 7 or class 10 call that
-  does not come from the ntdll loader routines is a more specific signal, but
-  telling it apart needs call stacks, because the `ApplyImagePatch` event
-  identifies only the calling process.
+#### NtManageHotPatch SSN monitoring
 
-- **Cross-process NtMapViewOfSection with SEC_IMAGE.** Standard indicator
-  for image-based techniques. Existing Sigma rules for cross-process section
-  mapping (e.g., `sysmon_event_10`) may correlate this with subsequent APC
-  activity.
+`NtManageHotPatch` is called by the ntdll loader (class 9,
+`ManageHotPatchCheckEnabled`) during initialization of almost every process,
+and on a device that receives hotpatch updates the loader also calls classes
+7, 8 and 10 inside ordinary processes, so a call to this syscall is not
+anomalous by itself. A class 7 or class 10 call that does not come from the
+ntdll loader routines is a more specific signal, but telling it apart needs
+call stacks, because the `ApplyImagePatch` event identifies only the calling
+process.
 
-- **NtQueueApcThread cross-process.** A well-known indicator. Sigma rule
-  `win_susp_apc_queue_thread` and similar detection logic monitor for
-  cross-process APC queuing. The `QueueApcThread` ETW-TI event (ID 4) is
-  consumed by most EDR products.
+#### Cross-process NtMapViewOfSection with SEC_IMAGE
 
-- **Temporary file in C:\Windows\Temp with immediate deletion.** Minifilter
-  products that monitor `IRP_MJ_CREATE` followed by rapid
-  `FileDispositionInformation` deletion may flag this pattern.
+Standard indicator for image-based techniques. Existing Sigma rules for
+cross-process section mapping (e.g., `sysmon_event_10`) may correlate this
+with subsequent APC activity.
 
-- **Behavioral correlation.** The sequence of process-open, section-map,
-  APC-queue within a short time window is a compound indicator that
-  behavioral correlation engines may detect, even if individual events are
-  below threshold.
+#### Cross-process NtQueueApcThread
 
-- **Kernel ETW call stack collection (Elastic 2025-2026).** Collects the
-  call stack at the kernel boundary. User-mode return-address spoofing does
-  not affect kernel-side stack collection. The syscall origin in
-  `MEM_PRIVATE` (BOF heap) is visible to this analysis.
+Sigma rule `win_susp_apc_queue_thread` and similar detection logic monitor
+for cross-process APC queuing. The `QueueApcThread` ETW-TI event (ID 4) is
+consumed by most EDR products.
 
-- **Memory provenance.** The mapped patch PE section appears as `MEM_IMAGE`
-  (file-backed) in the target process, which is favorable. However, the BOF
-  code itself runs from `MEM_PRIVATE` (beacon heap), which is flagged by
-  memory provenance scanners (Moneta, Patriot, vmemscan).
+#### Temporary file in C:\Windows\Temp with immediate deletion
+
+Minifilter products that monitor `IRP_MJ_CREATE` followed by rapid
+`FileDispositionInformation` deletion may flag this pattern.
+
+#### Behavioral correlation
+
+The sequence of process-open, section-map, APC-queue within a short time
+window is a compound indicator that behavioral correlation engines may detect,
+even if individual events are below threshold.
+
+#### Kernel ETW call stack collection (Elastic 2025-2026)
+
+Collects the call stack at the kernel boundary. User-mode return-address
+spoofing does not affect kernel-side stack collection. The syscall origin in
+`MEM_PRIVATE` (BOF heap) is visible to this analysis.
+
+#### Memory provenance
+
+The mapped patch PE section appears as `MEM_IMAGE` (file-backed) in the
+target process. The BOF code itself runs from `MEM_PRIVATE` (beacon heap),
+which is flagged by memory provenance scanners (Moneta, Patriot, vmemscan).
 
 ## Cleanup
 
